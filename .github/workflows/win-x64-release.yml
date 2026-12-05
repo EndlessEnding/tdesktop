@@ -1,0 +1,391 @@
+name: Windows x64 Release.
+
+on:
+  push:
+    branches:
+      - 'fix-*'
+  workflow_dispatch:
+    inputs:
+      only_cache:
+        description: 'Only prepare libraries and warm the cache.'
+        type: boolean
+        default: false
+      lto:
+        description: 'Enable LTO (links much slower).'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: win-x64-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+
+  windows-x64-release:
+    name: Windows x64 Release
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    env:
+      PREPARE_PATH: "Telegram/build/prepare/prepare.py"
+      BUILD_TARGET: win64
+      MSVC_ARCH: x64
+      LIBS_SUBDIR: '\win64'
+      MODULES_ARCH: x64
+      MSVC_TOOLSET: '14.44'
+      ONLY_CACHE: ${{ inputs.only_cache && 'true' || 'false' }}
+      ENABLE_LTO: ${{ inputs.lto && 'true' || 'false' }}
+
+    defaults:
+      run:
+        shell: cmd
+
+    steps:
+      - name: Free up runner disk space.
+        shell: pwsh
+        run: |
+          function Show-Free($label) {
+            Write-Host ("{0}: {1:N1} GB free" -f $label, ((Get-PSDrive C).Free / 1GB))
+          }
+          Show-Free 'before'
+
+          Get-Service docker -ErrorAction SilentlyContinue | Stop-Service -ErrorAction SilentlyContinue
+          wsl --shutdown 2> $null
+
+          $targets = @(
+            'C:\Android',
+            'C:\Miniconda',
+            'C:\Julia',
+            'C:\Program Files\MongoDB',
+            'C:\Program Files\MySQL',
+            'C:\Program Files\PostgreSQL',
+            'C:\Program Files\Amazon',
+            'C:\Program Files\Microsoft SQL Server',
+            'C:\Program Files (x86)\Microsoft SQL Server',
+            'C:\Program Files (x86)\Google',
+            'C:\Program Files\R',
+            'C:\hostedtoolcache\windows\Java_Temurin-Hotspot_jdk',
+            'C:\hostedtoolcache\windows\Ruby',
+            'C:\hostedtoolcache\windows\go',
+            'C:\hostedtoolcache\windows\node',
+            'C:\hostedtoolcache\windows\PyPy',
+            'C:\tools\kotlinc',
+            'C:\SeleniumWebDrivers'
+          )
+          foreach ($target in $targets) {
+            if (Test-Path $target) {
+              Remove-Item -Recurse -Force $target -ErrorAction SilentlyContinue
+              Write-Host "removed $target"
+            }
+          }
+          Show-Free 'after'
+
+      # Two /MP2 compilers on heavy files exhaust 16 GB RAM (C1060).
+      - name: Extend the pagefile.
+        uses: al-cheb/configure-pagefile-action@v1.3
+        with:
+          minimum-size: 16GB
+          maximum-size: 32GB
+          disk-root: 'C:'
+
+      # Build on D: when available so C: keeps space for the pagefile.
+      - name: Prepare directories.
+        run: |
+          if exist D:\ (
+            mkdir D:\TBuild\Libraries
+            mklink /d %GITHUB_WORKSPACE%\TBuild D:\TBuild
+          ) else (
+            mkdir %userprofile%\TBuild\Libraries
+            mklink /d %GITHUB_WORKSPACE%\TBuild %userprofile%\TBuild
+          )
+          echo TBUILD=%GITHUB_WORKSPACE%\TBuild>>%GITHUB_ENV%
+          echo LibrariesPath=%GITHUB_WORKSPACE%\TBuild\Libraries%LIBS_SUBDIR%>>%GITHUB_ENV%
+
+      - name: Set the build directory name.
+        shell: bash
+        run: echo "REPO_NAME=tdesktop" >> $GITHUB_ENV
+
+      - name: Clone.
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          submodules: recursive
+          path: ${{ env.TBUILD }}\${{ env.REPO_NAME }}
+
+      - name: First set up.
+        shell: bash
+        run: |
+          DOCPATH=$TBUILD/$REPO_NAME/docs/building-win.md
+          SDK="$(grep "SDK version" $DOCPATH | sed -r 's/.*\*\*(.*)\*\* SDK version.*/\1/')"
+          echo "SDK=$SDK" >> $GITHUB_ENV
+
+          sed -i '/CMAKE_${lang}_FLAGS_DEBUG_INIT/s/${_Zi}//' "$PROGRAMFILES"/CMake/share/cmake*/Modules/Platform/Windows-MSVC.cmake
+
+          echo "$(sha256sum $TBUILD/$REPO_NAME/$PREPARE_PATH | awk '{ print $1 }')" >> CACHE_KEY.txt
+          echo "$SDK" >> CACHE_KEY.txt
+          echo "release" >> CACHE_KEY.txt
+          echo "CACHE_KEY=$(sha256sum CACHE_KEY.txt | awk '{ print $1 }')" >> $GITHUB_ENV
+
+          echo "Configure git for cherry-picks."
+          git config --global user.email "you@example.com"
+          git config --global user.name "Sample"
+
+      - name: Set link-time optimization flags.
+        shell: bash
+        run: |
+          if [ "$ENABLE_LTO" == "true" ]; then
+            echo "LTO_FLAG=-D DESKTOP_APP_ENABLE_LTO=ON" >> $GITHUB_ENV
+          else
+            echo "LTO_FLAG=" >> $GITHUB_ENV
+          fi
+
+      - uses: Eden-CI/msvc-dev-cmd@master
+        name: Native Tools Command Prompt.
+        with:
+          arch: ${{ env.MSVC_ARCH }}
+          sdk: ${{ env.SDK }}
+          toolset: ${{ env.MSVC_TOOLSET }}
+
+      - name: Check the target architecture.
+        shell: bash
+        run: |
+          actual=$(env | sed -n 's/^[Pp]latform=//p' | head -1)
+          echo "vcvars set Platform=$actual, prepare.py needs x64"
+          [ "$actual" = "x64" ] || {
+            echo "::error::wrong target architecture: ${actual:-<unset>}"
+            exit 1
+          }
+
+      - name: NuGet sources.
+        run: |
+          nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
+          nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
+
+      - name: Make ATL available.
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -property installationPath
+          Write-Host "Visual Studio: $vs"
+
+          function Find-AtlRoot {
+            if ($env:VCToolsInstallDir) {
+              $preferred = Join-Path $env:VCToolsInstallDir 'atlmfc'
+              if (Test-Path (Join-Path $preferred 'include\atlbase.h')) { return $preferred }
+            }
+            $found = Get-ChildItem "$vs\VC\Tools\MSVC\*\atlmfc\include\atlbase.h" -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending | Select-Object -First 1
+            if ($found) { return (Split-Path (Split-Path $found.FullName -Parent) -Parent) }
+            return $null
+          }
+
+          $atlRoot = Find-AtlRoot
+          if (-not $atlRoot) {
+            Write-Host 'ATL is not installed, adding the component.'
+            $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vs_installer.exe"
+            $p = Start-Process -FilePath $installer -Wait -PassThru -ArgumentList `
+              'modify', '--installPath', "`"$vs`"", `
+              '--add', 'Microsoft.VisualStudio.Component.VC.ATL', `
+              '--quiet', '--norestart', '--nocache'
+            if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {
+              Write-Error "vs_installer failed with $($p.ExitCode)"; exit 1
+            }
+            $atlRoot = Find-AtlRoot
+          }
+          if (-not $atlRoot) { Write-Error 'atlbase.h still not found'; exit 1 }
+
+          Write-Host "ATL root: $atlRoot"
+
+          $legacy = Join-Path $vs 'VC\atlmfc'
+          $toolset = Join-Path $env:VCToolsInstallDir 'atlmfc'
+          foreach ($link in @($legacy, $toolset)) {
+            if (Test-Path $link) {
+              Write-Host "$link already exists"
+            } else {
+              New-Item -ItemType Junction -Path $link -Target $atlRoot | Out-Null
+              Write-Host "Linked $link -> $atlRoot"
+            }
+          }
+
+      - name: ThirdParty cache.
+        id: cache-third-party
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: ${{ runner.OS }}-x64-third-party-${{ env.CACHE_KEY }}-${{ github.run_id }}
+          restore-keys: ${{ runner.OS }}-x64-third-party-
+
+      - name: Libraries cache.
+        id: cache-libs
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ env.LibrariesPath }}\*
+            !${{ env.LibrariesPath }}\cache_keys
+            !${{ env.LibrariesPath }}\[qQ]t[_-]*
+            ${{ env.LibrariesPath }}\cache_keys\*
+            !${{ env.LibrariesPath }}\cache_keys\[qQ]t[_-]*
+          key: ${{ runner.OS }}-x64-libs-rel-${{ env.CACHE_KEY }}-${{ github.run_id }}
+          restore-keys: ${{ runner.OS }}-x64-libs-rel-
+
+      - name: Qt cache.
+        id: cache-qt
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ env.LibrariesPath }}\[qQ]t[_-]*
+            ${{ env.LibrariesPath }}\cache_keys\[qQ]t[_-]*
+          key: ${{ runner.OS }}-x64-qt-rel-${{ env.CACHE_KEY }}-${{ github.run_id }}
+          restore-keys: ${{ runner.OS }}-x64-qt-rel-
+
+      - name: Heal stale cache keys.
+        shell: bash
+        run: |
+          [ -d "$LibrariesPath" ] || exit 0
+          drop() {
+            rm -f "$LibrariesPath"/cache_keys/$1
+            echo "$2, dropped the $1 cache key"
+          }
+          [ -f "$LibrariesPath/yy_thunks/objs/x64/YY_Thunks_for_Win7.lib" ] \
+            || drop yy_thunks "YY-Thunks library missing"
+          [ -f "$LibrariesPath/tg_angle/out/Release/tg_angle.lib" ] \
+            || drop tg_angle "ANGLE library missing"
+          [ -f "$LibrariesPath/nv-codec-headers/Makefile" ] \
+            || drop nv-codec-headers "nv-codec-headers makefile missing"
+          for manifest in tlottie/Cargo.toml wallet-engine/bindgen/cpp/bindgen/Cargo.toml \
+                          tinyasr/Cargo.toml tinylid/Cargo.toml tmath/ffi/Cargo.toml tmarkdown/ffi/Cargo.toml; do
+            [ -f "$LibrariesPath/$manifest" ] \
+              || drop "${manifest%%/*}" "$manifest missing"
+          done
+          if [ -z "$(ls -A "$LibrariesPath/local/lib/pkgconfig" 2>/dev/null)" ]; then
+            for lib in dav1d openh264 opus libvpx; do
+              drop $lib "pkg-config files missing"
+            done
+          fi
+
+      - name: Libraries.
+        timeout-minutes: 285
+        run: |
+          set CARGO_INCREMENTAL=0
+          %TBUILD%\%REPO_NAME%\Telegram\build\prepare\win.bat silent
+
+      - name: Free up some disk space.
+        if: always()
+        shell: bash
+        run: |
+          [ -d "$LibrariesPath" ] || { echo "nothing to clean up"; exit 0; }
+          bash "$TBUILD/$REPO_NAME/Telegram/build/prune_libraries.sh" "$LibrariesPath" tdesktop_rust/out \
+            -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/qt6_windows7/*' -o -path '*/yy_thunks/*' -o -path '*/nv-codec-headers/*' -o -path '*/gas-preprocessor/*' -o -path '*/src/wallet_engine/*' || true
+
+      - name: Save ThirdParty cache.
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: ${{ runner.OS }}-x64-third-party-${{ env.CACHE_KEY }}-${{ github.run_id }}
+
+      - name: Save libraries cache.
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ env.LibrariesPath }}\*
+            !${{ env.LibrariesPath }}\cache_keys
+            !${{ env.LibrariesPath }}\[qQ]t[_-]*
+            ${{ env.LibrariesPath }}\cache_keys\*
+            !${{ env.LibrariesPath }}\cache_keys\[qQ]t[_-]*
+          key: ${{ runner.OS }}-x64-libs-rel-${{ env.CACHE_KEY }}-${{ github.run_id }}
+
+      - name: Save Qt cache.
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ env.LibrariesPath }}\[qQ]t[_-]*
+            ${{ env.LibrariesPath }}\cache_keys\[qQ]t[_-]*
+          key: ${{ runner.OS }}-x64-qt-rel-${{ env.CACHE_KEY }}-${{ github.run_id }}
+
+      - name: Build tree cache.
+        if: env.ONLY_CACHE == 'false'
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.TBUILD }}\${{ env.REPO_NAME }}\out
+          key: ${{ runner.OS }}-x64-out-rel-${{ env.CACHE_KEY }}-${{ github.run_id }}
+          restore-keys: ${{ runner.OS }}-x64-out-rel-${{ env.CACHE_KEY }}-
+
+      - name: Telegram Desktop build.
+        if: env.ONLY_CACHE == 'false'
+        env:
+          _CL_: /MP2
+          TDESKTOP_API_ID: ${{ secrets.TDESKTOP_API_ID || '611335' }}
+          TDESKTOP_API_HASH: ${{ secrets.TDESKTOP_API_HASH || 'd524b414d21f4d37f08684c1df41ac9c' }}
+        run: |
+          cd %TBUILD%\%REPO_NAME%\Telegram
+
+          set "CFG_FLAGS=lto=%LTO_FLAG% target=x64 nodebug=1 libs=%CACHE_KEY%"
+          set "CFG_MARKER=..\out\.ci_configure_flags"
+          set "REUSE_TREE=0"
+          if exist ..\out\CMakeCache.txt if exist "%CFG_MARKER%" (
+            for /f "usebackq delims=" %%a in ("%CFG_MARKER%") do (
+              if "%%a"=="%CFG_FLAGS%" set "REUSE_TREE=1"
+            )
+          )
+          if "%REUSE_TREE%"=="1" (
+            echo Reusing the configured build tree.
+            goto :build
+          )
+          echo Configuring the build tree.
+
+          call configure.bat ^
+          x64 ^
+          -D TDESKTOP_API_ID=%TDESKTOP_API_ID% ^
+          -D TDESKTOP_API_HASH=%TDESKTOP_API_HASH% ^
+          -D CMAKE_CONFIGURATION_TYPES=Release ^
+          -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
+          -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON ^
+          -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= ^
+          %LTO_FLAG% || exit /b 1
+
+          > "%CFG_MARKER%" echo %CFG_FLAGS%
+
+          :build
+          cmake --build ..\out --config Release --target Telegram --parallel 2 || exit /b 1
+
+      - name: Save build tree cache.
+        if: always() && env.ONLY_CACHE == 'false'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.TBUILD }}\${{ env.REPO_NAME }}\out
+          key: ${{ runner.OS }}-x64-out-rel-${{ env.CACHE_KEY }}-${{ github.run_id }}
+
+      - name: Prepare artifacts.
+        if: env.ONLY_CACHE == 'false'
+        shell: pwsh
+        run: |
+          $release = "$env:TBUILD\$env:REPO_NAME\out\Release"
+          New-Item -ItemType Directory -Path artifact -Force | Out-Null
+          Copy-Item -LiteralPath (Join-Path $release 'Telegram.exe') -Destination artifact
+          foreach ($rel in @(
+            'modules\x64\TelegramWidgetHelper.exe',
+            'modules\x64\d3d\d3dcompiler_47.dll'
+          )) {
+            $src = Join-Path $release $rel
+            if (Test-Path -LiteralPath $src) {
+              $dst = Join-Path 'artifact' (Split-Path $rel -Parent)
+              New-Item -ItemType Directory -Path $dst -Force | Out-Null
+              Copy-Item -LiteralPath $src -Destination $dst
+            }
+          }
+
+      - name: Upload artifact.
+        if: env.ONLY_CACHE == 'false'
+        uses: actions/upload-artifact@v7
+        with:
+          name: Telegram-x64-Release
+          path: artifact/
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
